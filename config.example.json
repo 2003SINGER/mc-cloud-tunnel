@@ -1,0 +1,39 @@
+{
+  "provider": "aliyun",
+  "frp_port": 7000,
+  "frp_token": "运行 init 自动生成随机密钥",
+  "tunnels": [
+    {
+      "name": "minecraft-java",
+      "protocol": "tcp",
+      "local_port": 25565,
+      "remote_port": 25565
+    },
+    {
+      "name": "simple-voice-chat-udp",
+      "protocol": "udp",
+      "local_port": 24454,
+      "remote_port": 24454
+    }
+  ],
+  "aliyun": {
+    "access_key_id": "",
+    "access_key_secret": "",
+    "region_id": "cn-chengdu",
+    "spot": false,
+    "instance_type": "",
+    "traffic_guard": {
+      "free_quota_gb": 20.0,
+      "warn_at_gb": 15.0,
+      "critical_at_gb": 18.0,
+      "auto_stop_at_gb": 19.2
+    }
+  },
+  "huawei": {
+    "access_key": "",
+    "secret_key": "",
+    "region_id": "cn-east-3",
+    "spot": false,
+    "instance_type": ""
+  }
+}

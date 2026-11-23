@@ -1,0 +1,15 @@
+# 敏感密钥与本地配置（切勿上传到公开仓库）
+config.json
+cloud-init.sh
+.keys/
+
+# 运行时缓存与服务端大文件
+.bin/
+.runtime_frpc.toml
+.selftest_frpc.toml
+__pycache__/
+*.pyc
+.DS_Store
+
+# MC 服务端本体（如不希望 Git 同步存档可保留忽略）
+mc-server/
