@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import hmac
@@ -14,6 +15,18 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+COMMON_MAINLAND_REGIONS = [
+    "cn-chengdu",
+    "cn-beijing",
+    "cn-hangzhou",
+    "cn-shanghai",
+    "cn-shenzhen",
+    "cn-guangzhou",
+    "cn-wulanchabu",
+    "cn-heyuan",
+    "cn-qingdao",
+    "cn-zhangjiakou",
+]
 TAG_KEY = "ManagedBy"
 TAG_VALUE = "mc-cloud-tunnel"
 RESOURCE_NAME = "mc-cloud-tunnel"
@@ -427,6 +440,105 @@ class AliyunProvider:
                 if item["id"] == inst_id and item["ip"] and item["status"] == "Running":
                     return item
         raise RuntimeError(f"等待实例 {inst_id} 启动超时，请执行 status 查看状态。")
+
+    def find_any_running_instances(self) -> List[Dict[str, Any]]:
+        """Scan configured region + common regions in parallel for ANY running Linux ECS with public IP."""
+        regions = [self.region_id] + [r for r in COMMON_MAINLAND_REGIONS if r != self.region_id]
+
+        def _scan_one(reg: str) -> List[Dict[str, Any]]:
+            try:
+                p = AliyunProvider(self.ak, self.sk, reg)
+                data = p.ecs("DescribeInstances", {"Status": "Running", "PageSize": 20})
+                found = []
+                for inst in data.get("Instances", {}).get("Instance", []):
+                    if str(inst.get("OSType", "linux")).lower() != "linux":
+                        continue
+                    pub_ips = inst.get("PublicIpAddress", {}).get("IpAddress", [])
+                    eip = inst.get("EipAddress", {}).get("IpAddress", "")
+                    ip = pub_ips[0] if pub_ips else eip
+                    if not ip:
+                        continue
+                    tags = inst.get("Tags", {}).get("Tag", [])
+                    is_managed = any(
+                        t.get("TagKey") == TAG_KEY and t.get("TagValue") == TAG_VALUE for t in tags
+                    )
+                    sgs = inst.get("SecurityGroupIds", {}).get("SecurityGroupId", [])
+                    found.append(
+                        {
+                            "id": inst["InstanceId"],
+                            "name": inst.get("InstanceName", ""),
+                            "status": inst.get("Status", ""),
+                            "ip": ip,
+                            "type": inst.get("InstanceType", ""),
+                            "zone": inst.get("ZoneId", ""),
+                            "region": reg,
+                            "sg_ids": sgs,
+                            "managed": is_managed,
+                        }
+                    )
+                return found
+            except Exception:
+                return []
+
+        results: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for chunk in pool.map(_scan_one, regions):
+                results.extend(chunk)
+        return results
+
+    def prepare_existing_instance(
+        self,
+        inst: Dict[str, Any],
+        setup_script: str,
+        required_ports: List[Tuple[str, int]],
+    ) -> None:
+        """
+        Ensure required ports are allowed on the existing instance's Security Group,
+        and deploy/start frps via Alibaba Cloud Assistant (RunCommand) with zero SSH needed!
+        """
+        reg = inst.get("region") or self.region_id
+        p = AliyunProvider(self.ak, self.sk, reg)
+        sg_ids = inst.get("sg_ids", [])
+        if sg_ids:
+            sg_id = sg_ids[0]
+            existing_perms = (
+                p.ecs("DescribeSecurityGroupAttribute", {"SecurityGroupId": sg_id})
+                .get("Permissions", {})
+                .get("Permission", [])
+            )
+            existing_set = {
+                (perm.get("IpProtocol", "").lower(), perm.get("PortRange", ""))
+                for perm in existing_perms
+                if perm.get("Direction") in ("ingress", None, "")
+            }
+            for proto, port in required_ports:
+                pr = f"{port}/{port}"
+                if (proto.lower(), pr) not in existing_set:
+                    print(f"  -> 正在为已有云电脑安全组 ({sg_id}) 自动放行端口 {proto.upper()} {port}...")
+                    p.ecs(
+                        "AuthorizeSecurityGroup",
+                        {
+                            "SecurityGroupId": sg_id,
+                            "IpProtocol": proto.lower(),
+                            "PortRange": pr,
+                            "SourceCidrIp": "0.0.0.0/0",
+                            "Policy": "accept",
+                            "Description": "mc-cloud-tunnel",
+                        },
+                    )
+
+        print(f"  -> 正在通过阿里云「云助手」免密向 {inst['id']} ({inst['ip']}) 部署启动穿透服务...")
+        b64_cmd = base64.b64encode(setup_script.encode("utf-8")).decode("utf-8")
+        p.ecs(
+            "RunCommand",
+            {
+                "Type": "RunShellScript",
+                "CommandContent": b64_cmd,
+                "ContentEncoding": "Base64",
+                "Timeout": 120,
+                "InstanceId.1": inst["id"],
+            },
+        )
 
     def get_monthly_cdt_traffic_gb(self) -> Optional[Tuple[float, float]]:
         """

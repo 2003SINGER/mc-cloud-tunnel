@@ -275,8 +275,11 @@ if [ ! -x /opt/frp/frps ]; then
   for PREFIX in "https://ghfast.top/https://github.com/" "https://gh-proxy.com/https://github.com/" "https://github.com/"; do
     if curl -fsSL --connect-timeout 8 --max-time 40 "${{PREFIX}}fatedier/frp/releases/download/v{FRP_VERSION}/${{TAR_NAME}}" -o /tmp/frp.tar.gz; then
       tar -xzf /tmp/frp.tar.gz -C /tmp
-      cp "/tmp/frp_{FRP_VERSION}_linux_${{FRP_ARCH}}/frps" /opt/frp/frps
-      chmod +x /opt/frp/frps
+      if [ ! -x /opt/frp/frps ]; then
+        cp "/tmp/frp_{FRP_VERSION}_linux_${{FRP_ARCH}}/frps" /opt/frp/frps.dl
+        chmod +x /opt/frp/frps.dl
+        mv /opt/frp/frps.dl /opt/frp/frps
+      fi
       rm -rf /tmp/frp*
       break
     fi
@@ -285,7 +288,8 @@ fi
 
 if [ -x /opt/frp/frps ]; then
   systemctl daemon-reload
-  systemctl enable --now frps
+  systemctl enable frps >/dev/null 2>&1 || true
+  systemctl restart frps
 fi
 """
 

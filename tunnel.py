@@ -28,6 +28,7 @@ from mc_tunnel.deployer import (
     generate_cloud_init_script,
     run_end_to_end_ping_test,
     run_local_frpc_foreground,
+    wait_tcp_port as wait_frps_already_up,
 )
 from mc_tunnel.huawei import HuaweiProvider
 
@@ -217,16 +218,50 @@ def cmd_up(args: argparse.Namespace) -> None:
     user_data = CLOUD_INIT_OUT.read_text(encoding="utf-8")
     req_ports = get_required_ports(cfg)
 
-    print(f"[2/4] 正在通过 {cfg['provider']} API 准备云服务器...")
-    inst = provider.create_instance(
-        ssh_pubkey=ssh_pub,
-        user_data_script=user_data,
-        required_ports=req_ports,
-        spot=bool(pcfg.get("spot", False)),
-        custom_type=str(pcfg.get("instance_type", "")),
-    )
+    print(f"[2/4] 正在检查 {cfg['provider']} 云服务器状态...")
+    borrowed = False
+    inst = None
+
+    finder = getattr(provider, "find_any_running_instances", None)
+    if callable(finder):
+        running_all = finder()
+        managed_running = [x for x in running_all if x.get("managed")]
+        external_running = [x for x in running_all if not x.get("managed")]
+
+        if managed_running:
+            inst = managed_running[0]
+            print(f"  -> 检测到已有专用的穿透云实例 [{inst['region']} | {inst['ip']}]，直接复用！")
+        elif external_running:
+            cand = external_running[0]
+            ans = (
+                input(
+                    f"\n  [发现已开云电脑] 检测到你当前已开启一台云主机:\n"
+                    f"    地域: {cand['region']} | 名称: {cand['name']} | 公网IP: {cand['ip']}\n"
+                    f"  是否直接借用这台云电脑联机？（不额外花钱买新机，关穿透时也不会误删它）[Y/n]: "
+                )
+                .strip()
+                .lower()
+            )
+            if ans in ("", "y", "yes"):
+                inst = cand
+                borrowed = True
+                if not wait_frps_already_up(cand["ip"], int(cfg["frp_port"])):
+                    provider.prepare_existing_instance(cand, user_data, req_ports)
+                else:
+                    # Still ensure MC ports are open in SG
+                    provider.prepare_existing_instance(cand, "true", req_ports)
+
+    if inst is None:
+        inst = provider.create_instance(
+            ssh_pubkey=ssh_pub,
+            user_data_script=user_data,
+            required_ports=req_ports,
+            spot=bool(pcfg.get("spot", False)),
+            custom_type=str(pcfg.get("instance_type", "")),
+        )
+
     ip = inst["ip"]
-    print(f"  -> 云服务器已运行！实例 ID: {inst['id']} | 公网 IP: {ip}")
+    print(f"  -> 云服务器已就绪！实例 ID: {inst['id']} | 公网 IP: {ip}")
 
     print("[3/4] 正在确认云端 frps 服务就绪...")
     ensure_remote_frps_ready(
@@ -251,7 +286,11 @@ def cmd_up(args: argparse.Namespace) -> None:
         traffic_guard=t_guard,
     )
 
-    if not args.keep:
+    if borrowed:
+        print(
+            f"\n[安全保护] {ip} 是你原本自己开启的云电脑（如实验机），已仅关闭本地 MC 穿透，未销毁该云主机！"
+        )
+    elif not args.keep:
         ans = input("\n是否现在立即释放并销毁云服务器以彻底停止计费？[Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
             count = provider.destroy_all()
@@ -372,13 +411,18 @@ def cmd_down(_args: argparse.Namespace) -> None:
 def cmd_status(_args: argparse.Namespace) -> None:
     cfg = load_or_create_config()
     provider, pcfg = get_cloud_provider(cfg)
-    items = provider.list_managed_instances()
+    finder = getattr(provider, "find_any_running_instances", None)
+    items = finder() if callable(finder) else provider.list_managed_instances()
     if not items:
-        print(f"[{cfg['provider']}] 当前没有受管云实例在运行（闲置 0 费用）。")
+        print(f"[{cfg['provider']}] 当前全账号没有运行中的 Linux 云实例（闲置 0 费用）。")
     else:
-        print(f"[{cfg['provider']}] 当前共有 {len(items)} 台云实例（请注意计费）:")
+        print(f"[{cfg['provider']}] 当前共有 {len(items)} 台运行中的云电脑:")
         for i in items:
-            print(f"  - ID: {i['id']} | 状态: {i['status']} | 公网IP: {i['ip']} | 规格: {i['type']} | 可用区: {i['zone']}")
+            tag_label = "本脚本创建" if i.get("managed", True) else "你手动创建的已有云电脑"
+            reg_str = f"地域: {i['region']} | " if "region" in i else ""
+            print(
+                f"  - [{tag_label}] {reg_str}ID: {i['id']} | 公网IP: {i['ip']} | 规格: {i['type']}"
+            )
 
     t_getter = getattr(provider, "get_monthly_cdt_traffic_gb", None)
     if callable(t_getter):
@@ -415,12 +459,26 @@ def cmd_launch(_args: argparse.Namespace) -> None:
         tunnels[0]["local_port"] = local_mc_port
 
     if has_ak:
-        mode = input("2. 检测到已配置云密钥：直接回车【自动买云主机并穿透】，或输入已有公网IP直接连接: ").strip()
+        mode = input("2. 直接按回车【自动检测已开云电脑 / 没开则自动买新机】，或输入指定公网IP: ").strip()
         if not mode:
             ns = argparse.Namespace(keep=False, local_port=local_mc_port)
             cmd_up(ns)
             return
         ip = mode
+        # If this IP belongs to an existing instance on the user's cloud account, auto-open SG & deploy via Cloud Assistant!
+        try:
+            provider, _ = get_cloud_provider(cfg)
+            finder = getattr(provider, "find_any_running_instances", None)
+            if callable(finder):
+                matched = [x for x in finder() if x["ip"] == ip]
+                if matched and not wait_frps_already_up(ip, int(cfg["frp_port"])):
+                    provider.prepare_existing_instance(
+                        matched[0],
+                        CLOUD_INIT_OUT.read_text(encoding="utf-8"),
+                        get_required_ports(cfg),
+                    )
+        except Exception:
+            pass
     else:
         ip = input("2. 请粘贴你在阿里云网页刚创建的实例【公网 IP】: ").strip()
         if not ip:
