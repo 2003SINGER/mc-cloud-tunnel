@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -41,6 +43,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "config.json"
 CLOUD_INIT_OUT = ROOT_DIR / "cloud-init.sh"
 PRISM_SESSION_PATH = ROOT_DIR / ".prism_session.json"
+PRISM_WORKER_PID_PATH = ROOT_DIR / ".prism_worker.pid"
 BIN_DIR = ROOT_DIR / ".bin"
 
 
@@ -521,12 +524,29 @@ def cmd_launch(_args: argparse.Namespace) -> None:
 def cmd_prism_start(_args: argparse.Namespace) -> None:
     """
     Prism Launcher 启动前钩子 (Pre-launch command):
-    先弹原生确认框（默认仅单人游玩，回车/超时不开云主机）；点「开启云联机」后再自动借用已有云电脑或买新机！
-    无论发生什么网络异常都返回 0，绝不卡死阻挡游戏启动。
+    0.05 秒立刻拉起后台 worker 并返回，完全不阻塞 MC 启动！
+    游戏启动的同时在后台弹窗询问是否开启云联机（以及并行创建云主机）。
+    """
+    kwargs: Dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x08000000
+    else:
+        kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "prism-worker"], **kwargs)
+    PRISM_WORKER_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
+
+
+def cmd_prism_worker(_args: argparse.Namespace) -> None:
+    """
+    后台异步执行的 Prism 联机弹窗与云主机部署进程（与 MC 游戏并行运行，0 启动延迟）。
     """
     try:
         if not ask_desktop_enable_tunnel():
-            print("[Prism Pre-launch] 已选择仅单人游玩，跳过云联机穿透。")
             return
 
         cfg = load_or_create_config()
@@ -621,8 +641,15 @@ def cmd_prism_start(_args: argparse.Namespace) -> None:
 def cmd_prism_stop(_args: argparse.Namespace) -> None:
     """
     Prism Launcher 退出后钩子 (Post-exit command):
-    游戏关闭后自动停止后台 frpc；若是脚本自建云主机则自动彻底销毁，若是借用的实验机则保留不动！
+    游戏关闭后自动停止后台 worker/frpc；若是脚本自建云主机则自动彻底销毁，若是借用的实验机则保留不动！
     """
+    if PRISM_WORKER_PID_PATH.exists():
+        try:
+            stop_background_pid(int(PRISM_WORKER_PID_PATH.read_text(encoding="utf-8").strip()))
+        except Exception:
+            pass
+        PRISM_WORKER_PID_PATH.unlink(missing_ok=True)
+
     if not PRISM_SESSION_PATH.exists():
         return
     try:
@@ -666,7 +693,8 @@ def main() -> None:
 
     sub.add_parser("down", help="一键销毁所有本工具创建的云实例")
     sub.add_parser("status", help="查看当前是否有运行中的云实例")
-    sub.add_parser("prism-start", help="Prism Launcher 启动前自动钩子")
+    sub.add_parser("prism-start", help="Prism Launcher 启动前自动钩子（0延迟异步触发）")
+    sub.add_parser("prism-worker", help="内部后台联机调度进程")
     sub.add_parser("prism-stop", help="Prism Launcher 退出后自动钩子")
 
     args = parser.parse_args()
@@ -682,6 +710,7 @@ def main() -> None:
             "down": cmd_down,
             "status": cmd_status,
             "prism-start": cmd_prism_start,
+            "prism-worker": cmd_prism_worker,
             "prism-stop": cmd_prism_stop,
         }[cmd_name](args)
     except KeyboardInterrupt:

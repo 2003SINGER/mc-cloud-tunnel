@@ -8,6 +8,7 @@ cloud-init.sh
 .runtime_frpc.toml
 .selftest_frpc.toml
 .prism_session.json
+.prism_worker.pid
 .prism_frpc.log
 __pycache__/
 *.pyc
