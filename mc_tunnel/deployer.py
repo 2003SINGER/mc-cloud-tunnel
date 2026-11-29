@@ -393,6 +393,68 @@ def ensure_remote_frps_ready(
     )
 
 
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to macOS or Windows clipboard without external dependencies."""
+    sys_name = platform.system().lower()
+    try:
+        if sys_name == "darwin":
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
+            return True
+        elif sys_name == "windows" or os.name == "nt":
+            subprocess.run(["clip"], input=text.encode("utf-8"), check=True)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def start_local_frpc_background(
+    frpc_bin: Path,
+    work_dir: Path,
+    server_ip: str,
+    frp_port: int,
+    auth_token: str,
+    tunnels: List[Dict[str, Any]],
+) -> int:
+    """Spawn frpc detached in background (for Prism Launcher Pre-launch hook) and return its PID."""
+    frpc_toml_path = work_dir / ".runtime_frpc.toml"
+    frpc_toml_path.write_text(
+        build_frpc_toml(server_ip, frp_port, auth_token, tunnels),
+        encoding="utf-8",
+    )
+    log_path = work_dir / ".prism_frpc.log"
+    log_f = open(log_path, "wb")
+    kwargs: Dict[str, Any] = {
+        "stdout": log_f,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        # DETACHED_PROCESS | CREATE_NO_WINDOW
+        kwargs["creationflags"] = 0x00000008 | 0x08000000
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen([str(frpc_bin), "-c", str(frpc_toml_path)], **kwargs)
+    return proc.pid
+
+
+def stop_background_pid(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            os.kill(pid, 15)
+    except Exception:
+        pass
+
+
 def send_desktop_alert(title: str, message: str) -> None:
     """Pop up a native OS notification on macOS or Windows so fullscreen MC players see traffic alerts."""
     sys_name = platform.system().lower()

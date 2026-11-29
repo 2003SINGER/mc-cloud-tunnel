@@ -7,6 +7,8 @@ cloud-init.sh
 .bin/
 .runtime_frpc.toml
 .selftest_frpc.toml
+.prism_session.json
+.prism_frpc.log
 __pycache__/
 *.pyc
 .DS_Store

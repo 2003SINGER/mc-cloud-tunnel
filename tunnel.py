@@ -22,12 +22,16 @@ from typing import Any, Dict, List, Tuple
 
 from mc_tunnel.aliyun import AliyunProvider
 from mc_tunnel.deployer import (
+    copy_to_clipboard,
     ensure_frp_binaries,
     ensure_remote_frps_ready,
     ensure_ssh_keypair,
     generate_cloud_init_script,
     run_end_to_end_ping_test,
     run_local_frpc_foreground,
+    send_desktop_alert,
+    start_local_frpc_background,
+    stop_background_pid,
     wait_tcp_port as wait_frps_already_up,
 )
 from mc_tunnel.huawei import HuaweiProvider
@@ -35,6 +39,7 @@ from mc_tunnel.huawei import HuaweiProvider
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "config.json"
 CLOUD_INIT_OUT = ROOT_DIR / "cloud-init.sh"
+PRISM_SESSION_PATH = ROOT_DIR / ".prism_session.json"
 BIN_DIR = ROOT_DIR / ".bin"
 
 
@@ -512,6 +517,133 @@ def cmd_launch(_args: argparse.Namespace) -> None:
     )
 
 
+def cmd_prism_start(_args: argparse.Namespace) -> None:
+    """
+    Prism Launcher 启动前钩子 (Pre-launch command):
+    全自动静默执行：借用已有云电脑或买新机 -> 部署 frps -> 后台拉起 frpc -> 复制公网IP到剪贴板并弹桌面通知！
+    无论发生什么网络异常都返回 0，绝不卡死阻挡游戏启动。
+    """
+    try:
+        cfg = load_or_create_config()
+        write_cloud_init_file(cfg)
+        ssh_priv, ssh_pub = ensure_ssh_keypair()
+        frpc_bin, linux_frps = ensure_frp_binaries(BIN_DIR, need_linux_frps=True)
+        provider, pcfg = get_cloud_provider(cfg)
+        user_data = CLOUD_INIT_OUT.read_text(encoding="utf-8")
+        req_ports = get_required_ports(cfg)
+
+        # Clean up any leftover background frpc from a crashed session
+        if PRISM_SESSION_PATH.exists():
+            try:
+                old = json.loads(PRISM_SESSION_PATH.read_text(encoding="utf-8"))
+                stop_background_pid(int(old.get("frpc_pid", 0)))
+            except Exception:
+                pass
+
+        borrowed = False
+        inst = None
+        finder = getattr(provider, "find_any_running_instances", None)
+        if callable(finder):
+            running_all = finder()
+            managed_running = [x for x in running_all if x.get("managed")]
+            external_running = [x for x in running_all if not x.get("managed")]
+            if managed_running:
+                inst = managed_running[0]
+            elif external_running:
+                inst = external_running[0]
+                borrowed = True
+                if not wait_frps_already_up(inst["ip"], int(cfg["frp_port"])):
+                    provider.prepare_existing_instance(inst, user_data, req_ports)
+                else:
+                    provider.prepare_existing_instance(inst, "true", req_ports)
+
+        if inst is None:
+            send_desktop_alert("MC 云穿透启动中...", "正在自动创建按量云服务器（约 35 秒），游戏随后自动打开。")
+            inst = provider.create_instance(
+                ssh_pubkey=ssh_pub,
+                user_data_script=user_data,
+                required_ports=req_ports,
+                spot=bool(pcfg.get("spot", False)),
+                custom_type=str(pcfg.get("instance_type", "")),
+            )
+
+        ip = inst["ip"]
+        ensure_remote_frps_ready(
+            host=ip,
+            frp_port=int(cfg["frp_port"]),
+            auth_token=cfg["frp_token"],
+            ssh_privkey=ssh_priv,
+            linux_frps=linux_frps,
+        )
+
+        pid = start_local_frpc_background(
+            frpc_bin=frpc_bin,
+            work_dir=ROOT_DIR,
+            server_ip=ip,
+            frp_port=int(cfg["frp_port"]),
+            auth_token=cfg["frp_token"],
+            tunnels=cfg["tunnels"],
+        )
+
+        mc_port = int(cfg["tunnels"][0]["remote_port"]) if cfg["tunnels"] else 25565
+        addr = f"{ip}:{mc_port}"
+        copied = copy_to_clipboard(addr)
+
+        PRISM_SESSION_PATH.write_text(
+            json.dumps(
+                {
+                    "frpc_pid": pid,
+                    "ip": ip,
+                    "addr": addr,
+                    "borrowed": borrowed,
+                    "instance_id": inst["id"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        mode_str = "已借用现有云电脑" if borrowed else "已自动创建云主机"
+        clip_str = "（已自动复制到剪贴板）" if copied else ""
+        msg = f"{mode_str}！联机地址 {addr}{clip_str}，进存档点「对局域网开放({mc_port})」即可。"
+        print(f"[Prism Pre-launch OK] {msg}")
+        send_desktop_alert("MC 联机通道已就绪！", msg)
+    except Exception as e:
+        print(f"[Prism Pre-launch 警告] {e}", file=sys.stderr)
+        send_desktop_alert("MC 云穿透启动失败（仍继续开游戏）", str(e)[:120])
+
+
+def cmd_prism_stop(_args: argparse.Namespace) -> None:
+    """
+    Prism Launcher 退出后钩子 (Post-exit command):
+    游戏关闭后自动停止后台 frpc；若是脚本自建云主机则自动彻底销毁，若是借用的实验机则保留不动！
+    """
+    if not PRISM_SESSION_PATH.exists():
+        return
+    try:
+        sess = json.loads(PRISM_SESSION_PATH.read_text(encoding="utf-8"))
+        stop_background_pid(int(sess.get("frpc_pid", 0)))
+        borrowed = bool(sess.get("borrowed", True))
+        ip = sess.get("ip", "")
+
+        if borrowed:
+            msg = f"已关闭本地 MC 穿透；你原本开启的云电脑 ({ip}) 保持运行未受影响。"
+            print(f"[Prism Post-exit OK] {msg}")
+            send_desktop_alert("MC 联机穿透已关闭", msg)
+        else:
+            cfg = load_or_create_config()
+            provider, _ = get_cloud_provider(cfg)
+            count = provider.destroy_all()
+            msg = f"游戏已退出，已自动彻底销毁 {count} 台临时云主机，当前 0 计费！"
+            print(f"[Prism Post-exit OK] {msg}")
+            send_desktop_alert("MC 云主机已自动销毁", msg)
+    except Exception as e:
+        print(f"[Prism Post-exit 警告] {e}", file=sys.stderr)
+        send_desktop_alert("MC 退出清理异常，请手动检查云主机", str(e)[:120])
+    finally:
+        PRISM_SESSION_PATH.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Minecraft 本地开服 + 阿里云/华为云即开即玩穿透工具")
     sub = parser.add_subparsers(dest="cmd")
@@ -529,6 +661,8 @@ def main() -> None:
 
     sub.add_parser("down", help="一键销毁所有本工具创建的云实例")
     sub.add_parser("status", help="查看当前是否有运行中的云实例")
+    sub.add_parser("prism-start", help="Prism Launcher 启动前自动钩子")
+    sub.add_parser("prism-stop", help="Prism Launcher 退出后自动钩子")
 
     args = parser.parse_args()
     cmd_name = args.cmd or "launch"
@@ -542,6 +676,8 @@ def main() -> None:
             "selftest": cmd_selftest,
             "down": cmd_down,
             "status": cmd_status,
+            "prism-start": cmd_prism_start,
+            "prism-stop": cmd_prism_stop,
         }[cmd_name](args)
     except KeyboardInterrupt:
         print("\n已取消。")
