@@ -455,6 +455,39 @@ def stop_background_pid(pid: int) -> None:
         pass
 
 
+def ask_desktop_enable_tunnel() -> bool:
+    """
+    Pop up a native OS dialog asking whether to enable cloud multiplayer for this launch.
+    Defaults to Singleplayer (False) so pressing Enter or timing out never spends cloud money.
+    """
+    sys_name = platform.system().lower()
+    try:
+        if sys_name == "darwin":
+            script = (
+                'button returned of (display dialog "本次启动 Minecraft 是否开启云端联机穿透？" '
+                'with title "MC 云联机开关" buttons {"仅单人游玩", "开启云联机"} '
+                'default button "仅单人游玩" giving up after 15)'
+            )
+            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            return "开启云联机" in res.stdout
+        elif sys_name == "windows" or os.name == "nt":
+            ps_cmd = (
+                "Add-Type -AssemblyName PresentationFramework; "
+                "[System.Windows.MessageBox]::Show("
+                "'本次启动 Minecraft 是否开启云端联机穿透？（选【否】直接单人游玩，不开云电脑）', "
+                "'MC 云联机开关', 'YesNo', 'Question', 'No')"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+            )
+            return res.stdout.strip().lower() == "yes"
+    except Exception:
+        pass
+    return False
+
+
 def send_desktop_alert(title: str, message: str) -> None:
     """Pop up a native OS notification on macOS or Windows so fullscreen MC players see traffic alerts."""
     sys_name = platform.system().lower()

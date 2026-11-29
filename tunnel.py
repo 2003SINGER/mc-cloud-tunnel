@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Tuple
 
 from mc_tunnel.aliyun import AliyunProvider
 from mc_tunnel.deployer import (
+    ask_desktop_enable_tunnel,
     copy_to_clipboard,
     ensure_frp_binaries,
     ensure_remote_frps_ready,
@@ -520,10 +521,14 @@ def cmd_launch(_args: argparse.Namespace) -> None:
 def cmd_prism_start(_args: argparse.Namespace) -> None:
     """
     Prism Launcher 启动前钩子 (Pre-launch command):
-    全自动静默执行：借用已有云电脑或买新机 -> 部署 frps -> 后台拉起 frpc -> 复制公网IP到剪贴板并弹桌面通知！
+    先弹原生确认框（默认仅单人游玩，回车/超时不开云主机）；点「开启云联机」后再自动借用已有云电脑或买新机！
     无论发生什么网络异常都返回 0，绝不卡死阻挡游戏启动。
     """
     try:
+        if not ask_desktop_enable_tunnel():
+            print("[Prism Pre-launch] 已选择仅单人游玩，跳过云联机穿透。")
+            return
+
         cfg = load_or_create_config()
         write_cloud_init_file(cfg)
         ssh_priv, ssh_pub = ensure_ssh_keypair()
