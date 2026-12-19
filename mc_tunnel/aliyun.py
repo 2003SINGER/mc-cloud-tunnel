@@ -118,8 +118,7 @@ class AliyunProvider:
             hint = ""
             if "NotEnoughBalance" in code or "100" in msg:
                 hint = (
-                    "\n  [提示] 阿里云开通按量付费 ECS 通常要求账户现金余额 ≥ 100 元作为门槛押金。"
-                    "\n         实际扣费会优先抵扣你的代金券（现金不会花掉，随时可提现）。"
+                    "\n  [提示] 阿里云开通按量付费 ECS 通常需要满足账户可用余额/代金券门槛，请以控制台最新规则为准。"
                 )
             elif "InvalidAccessKeyId" in code or "SignatureDoesNotMatch" in code:
                 hint = "\n  [提示] 请检查 config.json 中的阿里云 AccessKeyId 和 AccessKeySecret 是否正确。"
